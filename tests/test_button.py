@@ -94,16 +94,19 @@ async def test_start_charging_button_raises_when_not_plugged_in(
     mock_client.start_charging_session.assert_not_awaited()
 
 
-async def test_start_charging_communication_error_is_logged_not_raised(
-    hass, config_entry, mock_client
+@pytest.mark.parametrize(
+    "error",
+    [make_communication_error(), make_charging_status_validation_error()],
+    ids=["communication", "no_session_details"],
+)
+async def test_start_charging_error_after_start_is_logged_not_raised(
+    hass, config_entry, mock_client, error
 ):
     """ChargePoint sometimes errors even when the session started — treat as warning."""
     mock_client.get_home_charger_status = AsyncMock(
         return_value=make_mock_charger_status(plugged_in=True)
     )
-    mock_client.start_charging_session = AsyncMock(
-        side_effect=make_communication_error()
-    )
+    mock_client.start_charging_session = AsyncMock(side_effect=error)
 
     with patch(
         "custom_components.chargepoint.ChargePoint.create",

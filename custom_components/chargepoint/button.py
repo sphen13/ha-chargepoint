@@ -19,6 +19,7 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
+from pydantic import ValidationError
 from python_chargepoint.exceptions import APIError, CommunicationError
 from python_chargepoint.session import ChargingSession
 from python_chargepoint.types import HomeChargerStatus
@@ -114,6 +115,10 @@ class ChargePointChargerStartChargingButton(ButtonEntity, ChargePointChargerEnti
                 "Starting new ChargePoint session on Device ID: %s", self.charger_id
             )
             self.session = await self.client.start_charging_session(self.charger_id)
+        except ValidationError:
+            # Only the session details can fail to parse, and the library reads them
+            # after ChargePoint has confirmed the start.
+            _LOGGER.debug("Charging started, but its session has no details yet")
         except CommunicationError:
             # ChargePoint sometimes returns an error even when the session started.
             _LOGGER.warning(EXCEPTION_WARNING_MSG)
