@@ -575,6 +575,12 @@ async def _async_finish_entry_setup(
 ) -> None:
     await coordinator.async_config_entry_first_refresh()
 
+    # Entities describe their charger from its status, so without one they could not
+    # be created, and nothing would add them later. Let Home Assistant retry instead.
+    for charger_id, charger_data in coordinator.data[ACCT_HOME_CRGS].items():
+        if charger_data[ACCT_CHARGER_STATUS] is None:
+            raise ConfigEntryNotReady(f"No status for home charger {charger_id} yet")
+
     # Back-fill name2 for existing tracked public stations from live StationInfo data.
     _backfill_station_name2(hass, entry, coordinator.data.get(ACCT_PUBLIC_STATIONS, {}))
 
@@ -674,7 +680,9 @@ class ChargePointChargerEntity(CoordinatorEntity):
             manufacturer=self.manufacturer,
             model=self.charger_status.model,
             name=device_name,
-            sw_version=self.technical_info.software_version,
+            sw_version=(
+                self.technical_info.software_version if self.technical_info else None
+            ),
             configuration_url="https://www.chargepoint.com",
         )
 
@@ -698,7 +706,7 @@ class ChargePointChargerEntity(CoordinatorEntity):
         ]
 
     @property
-    def technical_info(self) -> HomeChargerTechnicalInfo:
+    def technical_info(self) -> Optional[HomeChargerTechnicalInfo]:
         return self.coordinator.data[ACCT_HOME_CRGS][self.charger_id][
             ACCT_CHARGER_TECH_INFO
         ]

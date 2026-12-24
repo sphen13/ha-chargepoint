@@ -109,6 +109,31 @@ async def _setup(hass, config_entry, client):
         await hass.async_block_till_done()
 
 
+async def test_setup_entry_without_charger_status_not_ready(
+    hass, config_entry, mock_client
+):
+    """Entities cannot be created without a status, so setup must be retried."""
+    mock_client.get_home_charger_status = AsyncMock(
+        side_effect=make_communication_error(status=503)
+    )
+    await _setup(hass, config_entry, mock_client)
+
+    assert config_entry.state == ConfigEntryState.SETUP_RETRY
+    mock_client.close.assert_awaited_once()
+
+
+async def test_setup_entry_without_technical_info_creates_entities(
+    hass, config_entry, mock_client
+):
+    mock_client.get_home_charger_technical_info = AsyncMock(
+        side_effect=make_communication_error(status=503)
+    )
+    await _setup(hass, config_entry, mock_client)
+
+    assert config_entry.state == ConfigEntryState.LOADED
+    assert get_entity_id(hass, "button", f"{CHARGER_ID}_stop_charging_session")
+
+
 # ---------------------------------------------------------------------------
 # Coordinator data fetching
 # ---------------------------------------------------------------------------
@@ -393,6 +418,7 @@ async def test_outage_does_not_slow_down_a_shorter_poll_interval(
     [
         "get_home_charger_config",
         "get_home_charger_schedule",
+        "get_home_charger_technical_info",
         "get_user_charging_status",
         "get_charging_session",
     ],
