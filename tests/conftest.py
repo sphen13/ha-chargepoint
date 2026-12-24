@@ -193,8 +193,8 @@ def make_mock_home_charger_schedule(*, enabled=True):
 # ---------------------------------------------------------------------------
 
 
-def make_communication_error(message="API error"):
-    return CommunicationError(MagicMock(), message)
+def make_communication_error(message="API error", status=400):
+    return CommunicationError(MagicMock(status=status), message)
 
 
 def make_login_error(message="Invalid credentials"):

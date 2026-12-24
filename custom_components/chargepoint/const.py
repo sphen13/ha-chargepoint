@@ -38,6 +38,10 @@ POLL_INTERVAL_OPTIONS = {
 }
 POLL_INTERVAL_DEFAULT = 180
 
+# While ChargePoint fails to answer, the last good data is kept for this many poll
+# intervals, and the next poll runs after this many seconds at the latest.
+LAST_GOOD_POLLS = 3
+RETRY_INTERVAL = 30
 
 TOKEN_FILE_NAME = "chargepoint_session.json"
 CHARGER_SESSION_STATE_IN_USE = "IN_USE"

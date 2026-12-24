@@ -1,8 +1,10 @@
 """Tests for ChargePoint integration setup and coordinator."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import ClientConnectionError
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_PASSWORD
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -11,8 +13,12 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.chargepoint.const import (
     CONF_USERNAME,
+    DATA_COORDINATOR,
     DOMAIN,
+    LAST_GOOD_POLLS,
     OPTION_PUBLIC_CHARGERS,
+    POLL_INTERVAL_DEFAULT,
+    RETRY_INTERVAL,
     USER_AGENT,
 )
 
@@ -21,6 +27,7 @@ from .conftest import (
     COULOMB_TOKEN,
     PUBLIC_STATION_ID,
     USERNAME,
+    get_entity_id,
     make_charging_status_validation_error,
     make_communication_error,
     make_datadome_captcha,
@@ -91,6 +98,17 @@ async def test_setup_entry_communication_error_not_ready(hass, config_entry):
     assert config_entry.state == ConfigEntryState.SETUP_RETRY
 
 
+async def _setup(hass, config_entry, client):
+    with patch(
+        "custom_components.chargepoint.ChargePoint.create",
+        new_callable=AsyncMock,
+        return_value=client,
+    ):
+        config_entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+
 # ---------------------------------------------------------------------------
 # Coordinator data fetching
 # ---------------------------------------------------------------------------
@@ -140,8 +158,6 @@ async def test_coordinator_no_session_when_not_charging(hass, setup_integration)
 async def test_coordinator_invalid_session_raises_auth_failed(
     hass, setup_integration, mock_client
 ):
-    from custom_components.chargepoint.const import DATA_COORDINATOR
-
     coordinator = hass.data[DOMAIN][setup_integration.entry_id][DATA_COORDINATOR]
     mock_client.get_account = AsyncMock(side_effect=make_invalid_session())
 
@@ -152,8 +168,6 @@ async def test_coordinator_invalid_session_raises_auth_failed(
 async def test_coordinator_datadome_captcha_raises_auth_failed(
     hass, setup_integration, mock_client
 ):
-    from custom_components.chargepoint.const import DATA_COORDINATOR
-
     coordinator = hass.data[DOMAIN][setup_integration.entry_id][DATA_COORDINATOR]
     mock_client.get_account = AsyncMock(side_effect=make_datadome_captcha())
 
@@ -165,8 +179,6 @@ async def test_coordinator_communication_error_raises_update_failed(
     hass, setup_integration, mock_client
 ):
     from homeassistant.helpers.update_coordinator import UpdateFailed
-
-    from custom_components.chargepoint.const import DATA_COORDINATOR
 
     coordinator = hass.data[DOMAIN][setup_integration.entry_id][DATA_COORDINATOR]
     mock_client.get_account = AsyncMock(side_effect=make_communication_error())
@@ -207,8 +219,6 @@ async def test_coordinator_runtime_error_relogin_invalid_session_raises_auth_fai
     hass, setup_integration, mock_client
 ):
     """When re-login after session expiry fails with InvalidSession, ConfigEntryAuthFailed is raised."""
-    from custom_components.chargepoint.const import DATA_COORDINATOR
-
     coordinator = hass.data[DOMAIN][setup_integration.entry_id][DATA_COORDINATOR]
     mock_client.get_account = AsyncMock(
         side_effect=RuntimeError("Must login to use ChargePoint API")
@@ -227,8 +237,6 @@ async def test_coordinator_runtime_error_relogin_communication_error_raises_upda
 ):
     """When re-login after session expiry fails with a network error, UpdateFailed is raised."""
     from homeassistant.helpers.update_coordinator import UpdateFailed
-
-    from custom_components.chargepoint.const import DATA_COORDINATOR
 
     coordinator = hass.data[DOMAIN][setup_integration.entry_id][DATA_COORDINATOR]
     mock_client.get_account = AsyncMock(
@@ -310,6 +318,94 @@ async def test_coordinator_charger_status_error_sets_status_none(
 
     assert CHARGER_ID in data[ACCT_HOME_CRGS]
     assert data[ACCT_HOME_CRGS][CHARGER_ID][ACCT_CHARGER_STATUS] is None
+
+
+# ---------------------------------------------------------------------------
+# Short ChargePoint outages
+# ---------------------------------------------------------------------------
+
+_OUTAGES = pytest.mark.parametrize(
+    "error",
+    [
+        make_communication_error(status=503),
+        ClientConnectionError("offline"),
+        TimeoutError(),
+    ],
+    ids=["http", "connection", "timeout"],
+)
+
+
+@_OUTAGES
+@pytest.mark.parametrize(
+    "method", ["get_account", "get_home_chargers", "get_home_charger_status"]
+)
+async def test_outage_keeps_entities_available_and_polls_sooner(
+    hass, freezer, setup_integration, mock_client, method, error
+):
+    coordinator = hass.data[DOMAIN][setup_integration.entry_id][DATA_COORDINATOR]
+    entity_id = get_entity_id(hass, "sensor", f"{CHARGER_ID}_charging_status")
+    read = getattr(mock_client, method)
+    read.side_effect = error
+
+    freezer.tick(LAST_GOOD_POLLS * POLL_INTERVAL_DEFAULT - 1)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "Available"
+    assert coordinator.update_interval == timedelta(seconds=RETRY_INTERVAL)
+
+    # A longer outage has to show, and must not be polled any faster than usual.
+    freezer.tick(2)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "unavailable"
+    assert coordinator.update_interval == timedelta(seconds=POLL_INTERVAL_DEFAULT)
+
+    read.side_effect = None
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "Available"
+    assert coordinator.update_interval == timedelta(seconds=POLL_INTERVAL_DEFAULT)
+
+
+async def test_outage_does_not_slow_down_a_shorter_poll_interval(
+    hass, config_entry, mock_client
+):
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(config_entry, options={"poll_interval": 30})
+    with patch("custom_components.chargepoint.RETRY_INTERVAL", 60), patch(
+        "custom_components.chargepoint.ChargePoint.create",
+        new_callable=AsyncMock,
+        return_value=mock_client,
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+        mock_client.get_account.side_effect = make_communication_error(status=503)
+        coordinator = hass.data[DOMAIN][config_entry.entry_id][DATA_COORDINATOR]
+        await coordinator.async_refresh()
+
+    assert coordinator.last_update_success
+    assert coordinator.update_interval == timedelta(seconds=30)
+
+
+@_OUTAGES
+@pytest.mark.parametrize(
+    "method",
+    [
+        "get_home_charger_config",
+        "get_home_charger_schedule",
+        "get_user_charging_status",
+        "get_charging_session",
+    ],
+)
+async def test_outage_of_one_detail_from_the_start_leaves_the_rest_available(
+    hass, config_entry, mock_client_with_session, method, error
+):
+    """With no earlier result to fall back on, only that detail is missing."""
+    getattr(mock_client_with_session, method).side_effect = error
+    await _setup(hass, config_entry, mock_client_with_session)
+
+    entity_id = get_entity_id(hass, "sensor", f"{CHARGER_ID}_charging_status")
+    assert hass.states.get(entity_id).state == "Available"
 
 
 async def test_coordinator_charging_status_error_does_not_fail_update(

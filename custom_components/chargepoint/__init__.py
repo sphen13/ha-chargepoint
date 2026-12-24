@@ -6,9 +6,13 @@ Custom integration to integrate ChargePoint with Home Assistant.
 import asyncio
 import logging
 import os
+from collections.abc import Awaitable, Callable, Hashable
 from datetime import timedelta
-from typing import Any, Mapping, Optional
+from functools import partial
+from time import monotonic
+from typing import Any, Mapping, Optional, TypeVar
 
+from aiohttp import ClientError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_ACCESS_TOKEN,
@@ -60,12 +64,14 @@ from .const import (
     DATA_COORDINATOR,
     DOMAIN,
     ISSUE_URL,
+    LAST_GOOD_POLLS,
     OPTION_POLL_INTERVAL,
     OPTION_PUBLIC_CHARGERS,
     PLATFORMS,
     POLL_INTERVAL_DEFAULT,
     POLL_INTERVAL_OPTIONS,
     PUBLIC_STATION_ID_PREFIX,
+    RETRY_INTERVAL,
     TOKEN_FILE_NAME,
     USER_AGENT,
     VERSION,
@@ -74,6 +80,46 @@ from .renewable_auth import WEB_AUTH, credential_store, web_renewal_config
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+_T = TypeVar("_T")
+
+# The library lets connection errors and timeouts through as they are.
+READ_ERRORS = (CommunicationError, ClientError, TimeoutError)
+
+
+def _is_outage(exc: Exception) -> bool:
+    """Whether a read failed because ChargePoint or the network is down."""
+    if isinstance(exc, CommunicationError):
+        return exc.response.status in (500, 502, 503, 504)
+    return True
+
+
+class LastGoodReads:
+    """Bridge short ChargePoint outages with the last good result of each read."""
+
+    def __init__(self, max_age: float) -> None:
+        self._max_age = max_age
+        self._results: dict[Hashable, tuple[float, Any]] = {}
+        # Whether a read since the last reset had to use an earlier result.
+        self.used = False
+
+    async def read(self, key: Hashable, fetch: Callable[[], Awaitable[_T]]) -> _T:
+        """Return a fresh result, or a recent one if ChargePoint is failing."""
+        try:
+            result = await fetch()
+        except READ_ERRORS as exc:
+            last_good = self._results.get(key)
+            if (
+                last_good is None
+                or monotonic() - last_good[0] > self._max_age
+                or not _is_outage(exc)
+            ):
+                raise
+            _LOGGER.debug("Keeping the last good result for %s: %r", key, exc)
+            self.used = True
+            return last_good[1]
+        self._results[key] = (monotonic(), result)
+        return result
 
 
 def _migrate_public_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -158,7 +204,7 @@ def _remove_stale_public_entities(
 
 
 async def _fetch_public_stations(
-    client: ChargePoint, options: Mapping[str, Any]
+    client: ChargePoint, options: Mapping[str, Any], reads: LastGoodReads
 ) -> dict[int, Any]:
     """Fetch StationInfo for every tracked public station, concurrently."""
     chargers = options.get(OPTION_PUBLIC_CHARGERS, [])
@@ -167,8 +213,10 @@ async def _fetch_public_stations(
 
     async def _fetch_one(device_id: int) -> tuple[int, Any]:
         try:
-            return device_id, await client.get_station(device_id)
-        except CommunicationError:
+            return device_id, await reads.read(
+                ("station", device_id), partial(client.get_station, device_id)
+            )
+        except READ_ERRORS:
             _LOGGER.warning("Failed to fetch public station %s, skipping", device_id)
             return device_id, None
 
@@ -212,32 +260,36 @@ def _backfill_station_name2(
 
 
 async def _async_fetch_home_charger_data(
-    client: ChargePoint, charger: int
+    client: ChargePoint, charger: int, reads: LastGoodReads
 ) -> dict[str, Any]:
     """Fetch all data for a single home charger concurrently, tolerating partial failures."""
 
-    async def _safe_fetch(coro, warning_msg):
+    async def _safe_fetch(key, fetch, warning_msg):
         try:
-            return await coro
-        except CommunicationError:
+            return await reads.read((key, charger), partial(fetch, charger))
+        except READ_ERRORS:
             _LOGGER.warning(warning_msg, charger)
             return None
 
     hcrg_status, hcrg_tech_info, hcrg_config, hcrg_schedule = await asyncio.gather(
         _safe_fetch(
-            client.get_home_charger_status(charger),
+            ACCT_CHARGER_STATUS,
+            client.get_home_charger_status,
             "Failed to get status for charger %s, charger will be marked unavailable",
         ),
         _safe_fetch(
-            client.get_home_charger_technical_info(charger),
+            ACCT_CHARGER_TECH_INFO,
+            client.get_home_charger_technical_info,
             "Failed to get technical info for charger %s",
         ),
         _safe_fetch(
-            client.get_home_charger_config(charger),
+            ACCT_CHARGER_CONFIG,
+            client.get_home_charger_config,
             "Failed to get configuration for charger %s",
         ),
         _safe_fetch(
-            client.get_home_charger_schedule(charger),
+            ACCT_CHARGER_SCHEDULE,
+            client.get_home_charger_schedule,
             "Failed to get schedule for charger %s",
         ),
     )
@@ -273,6 +325,7 @@ async def _async_recreate_client(
 async def _async_coordinator_update(
     client: ChargePoint,
     entry: ConfigEntry,
+    reads: LastGoodReads,
     previous_data: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Fetch all ChargePoint data for one coordinator update cycle."""
@@ -284,13 +337,13 @@ async def _async_coordinator_update(
         ACCT_PUBLIC_STATIONS: {},
     }
     try:
-        account: Account = await client.get_account()
+        account: Account = await reads.read(ACCT_INFO, client.get_account)
         _LOGGER.debug("Account information: %s", account)
         data[ACCT_INFO] = account
 
         try:
-            crg_status: Optional[UserChargingStatus] = (
-                await client.get_user_charging_status()
+            crg_status: Optional[UserChargingStatus] = await reads.read(
+                ACCT_CRG_STATUS, client.get_user_charging_status
             )
             _LOGGER.debug("User charging status: %s", crg_status)
             data[ACCT_CRG_STATUS] = crg_status
@@ -302,7 +355,7 @@ async def _async_coordinator_update(
                     )
                     _LOGGER.debug("Charging session: %s", crg_session)
                     data[ACCT_SESSION] = crg_session
-                except (CommunicationError, ValidationError):
+                except (*READ_ERRORS, ValidationError):
                     # The session API intermittently returns an empty/partial
                     # payload for a session_id it just reported (stale / not-yet
                     # eventually-consistent session). Without catching the
@@ -314,7 +367,7 @@ async def _async_coordinator_update(
                     )
                     if previous_data is not None:
                         data[ACCT_SESSION] = previous_data.get(ACCT_SESSION)
-        except (CommunicationError, ValidationError):
+        except (*READ_ERRORS, ValidationError):
             _LOGGER.warning(
                 "Failed to fetch user charging status; "
                 "retaining last known session data to avoid energy sensor reset"
@@ -323,16 +376,18 @@ async def _async_coordinator_update(
                 data[ACCT_CRG_STATUS] = previous_data.get(ACCT_CRG_STATUS)
                 data[ACCT_SESSION] = previous_data.get(ACCT_SESSION)
 
-        home_chargers: list = await client.get_home_chargers()
+        home_chargers: list = await reads.read(ACCT_HOME_CRGS, client.get_home_chargers)
         results = await asyncio.gather(
             *(
-                _async_fetch_home_charger_data(client, charger)
+                _async_fetch_home_charger_data(client, charger, reads)
                 for charger in home_chargers
             )
         )
         data[ACCT_HOME_CRGS] = dict(zip(home_chargers, results))
 
-        data[ACCT_PUBLIC_STATIONS] = await _fetch_public_stations(client, entry.options)
+        data[ACCT_PUBLIC_STATIONS] = await _fetch_public_stations(
+            client, entry.options, reads
+        )
 
         return data
     except RenewalRequired as exc:
@@ -358,7 +413,7 @@ async def _async_coordinator_update(
             "Reauthentication required."
         )
         raise ConfigEntryAuthFailed(exc) from exc
-    except CommunicationError as err:
+    except READ_ERRORS as err:
         _LOGGER.error("Failed to update ChargePoint State")
         raise UpdateFailed from err
 
@@ -434,8 +489,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     async def async_update_data():
         nonlocal client
+        reads.used = False
         try:
-            data = await _async_coordinator_update(client, entry, coordinator.data)
+            data = await _async_coordinator_update(
+                client, entry, reads, coordinator.data
+            )
         except RuntimeError:
             if web_enabled:
                 raise
@@ -449,7 +507,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             stored_token: str = entry.data.get(CONF_ACCESS_TOKEN) or ""
             client = await _async_recreate_client(username, stored_token, client)
             hass.data[DOMAIN][entry.entry_id][DATA_CLIENT] = client
-            data = await _async_coordinator_update(client, entry, coordinator.data)
+            data = await _async_coordinator_update(
+                client, entry, reads, coordinator.data
+            )
+        finally:
+            # Poll again soon while bridging an outage. Once the last good data is
+            # too old to use, go back to the interval the user chose.
+            coordinator.update_interval = timedelta(
+                seconds=(
+                    min(RETRY_INTERVAL, poll_interval) if reads.used else poll_interval
+                )
+            )
 
         current_token = entry.data.get(CONF_ACCESS_TOKEN)
         fresh_token = client.coulomb_token
@@ -468,6 +536,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             POLL_INTERVAL_DEFAULT,
         )
         poll_interval = POLL_INTERVAL_DEFAULT
+    reads = LastGoodReads(max_age=LAST_GOOD_POLLS * poll_interval)
 
     coordinator = DataUpdateCoordinator(
         hass,
