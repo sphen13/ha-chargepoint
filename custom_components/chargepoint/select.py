@@ -2,13 +2,17 @@
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
 
+from aiohttp import ClientError
 from homeassistant.components.select import SelectEntity, SelectEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfElectricCurrent
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from python_chargepoint.exceptions import APIError
 
 from . import ChargePointChargerEntity
@@ -20,6 +24,10 @@ _EXCEPTION_MSG = (
     "ChargePoint returned an exception, you might want to "
     "double check the amperage in the app."
 )
+
+# ChargePoint accepts a new limit at once, but can keep reporting the old one for a
+# while. Show the new limit for this long (seconds), then trust what is reported.
+_NEW_LIMIT_HOLD = 60
 
 
 @dataclass(frozen=True)
@@ -46,7 +54,21 @@ class ChargePointChargerChargeLimitSelectEntity(SelectEntity, ChargePointCharger
         self._attr_options = [
             str(v) for v in self.charger_status.possible_amperage_limits
         ]
-        self._attr_current_option = str(self.charger_status.amperage_limit)
+        self._new_limit: Optional[str] = None
+        self._cancel_hold: Optional[CALLBACK_TYPE] = None
+
+    @property
+    def current_option(self) -> str:
+        return self._new_limit or str(self.charger_status.amperage_limit)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._cancel_hold:
+            self._cancel_hold()
+        await super().async_will_remove_from_hass()
+
+    async def _end_hold(self, _now: datetime) -> None:
+        self._new_limit = None
+        await self.coordinator.async_refresh()
 
     async def async_select_option(self, option: str) -> None:
         try:
@@ -56,11 +78,19 @@ class ChargePointChargerChargeLimitSelectEntity(SelectEntity, ChargePointCharger
                 int(option),
             )
             await self.client.set_amperage_limit(self.charger_id, int(option))
-            self._attr_current_option = option
-        except APIError:
+        except (APIError, ClientError, TimeoutError) as exc:
             _LOGGER.exception(_EXCEPTION_MSG)
-            raise HomeAssistantError("Cannot set new amperage limit!")
+            raise HomeAssistantError(f"Cannot set new amperage limit! {exc!r}") from exc
 
+        if self._cancel_hold:
+            self._cancel_hold()
+        self._new_limit = option
+        self._cancel_hold = async_call_later(
+            self.hass,
+            _NEW_LIMIT_HOLD,
+            HassJob(self._end_hold, cancel_on_shutdown=True),
+        )
+        self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
 
