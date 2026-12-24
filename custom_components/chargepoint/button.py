@@ -39,9 +39,9 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# After a start/stop action, poll at these intervals (seconds) to pick up the
-# new charging state as soon as the API reflects it.
-_CHARGING_FAST_POLL_DELAYS = (3, 8, 15, 30, 60)
+# After a start/stop action, poll after these delays (seconds) to pick up the
+# new charging state as soon as the API reflects it, which can take a minute.
+_CHARGING_FAST_POLL_DELAYS = (3, 8, 15, 30, 45, 60, 90)
 
 
 def _schedule_charging_update(

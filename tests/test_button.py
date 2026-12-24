@@ -1,10 +1,13 @@
 """Tests for ChargePoint button entities."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import ClientConnectionError
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from python_chargepoint.types import HomeChargerStatus
 from python_chargepoint.web_auth import RenewalUnavailable
 
@@ -446,6 +449,40 @@ async def test_start_charging_schedules_fast_poll(hass, config_entry, mock_clien
     assert mock_call_later.call_count == len(_CHARGING_FAST_POLL_DELAYS)
     actual_delays = {call.args[1] for call in mock_call_later.call_args_list}
     assert actual_delays == set(_CHARGING_FAST_POLL_DELAYS)
+
+
+@pytest.mark.parametrize("reported_after", [31, 61])
+async def test_stop_button_appears_soon_after_a_slow_start(
+    hass, freezer, config_entry, mock_client, reported_after
+):
+    """ChargePoint can take a minute to report that charging started."""
+    status = make_mock_charger_status(plugged_in=True)
+    mock_client.get_home_charger_status = AsyncMock(return_value=status)
+    with patch(
+        "custom_components.chargepoint.ChargePoint.create",
+        new_callable=AsyncMock,
+        return_value=mock_client,
+    ):
+        config_entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    async def _advance(seconds):
+        for _ in range(seconds):
+            freezer.tick(timedelta(seconds=1))
+            async_fire_time_changed(hass, dt_util.utcnow())
+            await hass.async_block_till_done(wait_background_tasks=True)
+
+    stop_id = get_entity_id(hass, "button", f"{CHARGER_ID}_stop_charging_session")
+    await _press(
+        hass, get_entity_id(hass, "button", f"{CHARGER_ID}_start_charging_session")
+    )
+    await _advance(reported_after)
+    assert hass.states.get(stop_id).state == "unavailable"
+
+    status.charging_status = "CHARGING"
+    await _advance(reported_after // 2)
+    assert hass.states.get(stop_id).state != "unavailable"
 
 
 async def test_stop_charging_schedules_fast_poll(
