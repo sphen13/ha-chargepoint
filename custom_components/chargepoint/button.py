@@ -3,6 +3,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Optional
 
 from homeassistant.components.button import (
     ButtonDeviceClass,
@@ -14,13 +15,21 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+)
 from python_chargepoint.exceptions import APIError, CommunicationError
+from python_chargepoint.session import ChargingSession
+from python_chargepoint.types import HomeChargerStatus
 
-from . import ChargePointChargerEntity, ChargePointEntity
+from . import READ_ERRORS, ChargePointChargerEntity, ChargePointEntity
 from .const import (
+    ACCT_CRG_STATUS,
     ACCT_HOME_CRGS,
+    ACCT_SESSION,
     CHARGER_SESSION_STATE_IN_USE,
+    CHARGER_STATUS_CHARGING,
     DATA_CLIENT,
     DATA_COORDINATOR,
     DOMAIN,
@@ -44,6 +53,24 @@ def _schedule_charging_update(
 
     for delay in _CHARGING_FAST_POLL_DELAYS:
         async_call_later(hass, delay, _refresh)
+
+
+def _in_use(session: Optional[ChargingSession]) -> bool:
+    return (
+        session is not None
+        and session.charging_state.upper() == CHARGER_SESSION_STATE_IN_USE
+    )
+
+
+def _reported_session(status: HomeChargerStatus) -> Optional[tuple[int, int]]:
+    """Return the port and ID of the session that the charger itself reports."""
+    # The library passes this field through without declaring it.
+    for session in (status.model_extra or {}).get("sessions") or []:
+        try:
+            return int(session["port"]), int(session["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 @dataclass(frozen=True)
@@ -96,7 +123,42 @@ class ChargePointChargerStartChargingButton(ButtonEntity, ChargePointChargerEnti
         _schedule_charging_update(self.hass, self.coordinator)
 
 
-class ChargePointChargerStopChargingButton(ButtonEntity, ChargePointChargerEntity):
+class ChargePointStopButton(ButtonEntity, CoordinatorEntity):
+    """Common behavior of the buttons that stop a charging session."""
+
+    @property
+    def _is_charging(self) -> bool:
+        raise NotImplementedError
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._is_charging
+
+    async def _async_stop(self, session: ChargingSession) -> None:
+        """Stop a session, and raise unless charging has ended."""
+        _LOGGER.info("Stopping ChargePoint session: %s", session.session_id)
+        try:
+            await session.stop()
+        except READ_ERRORS as exc:
+            # The session can end without ChargePoint confirming it, so check.
+            await self.coordinator.async_refresh()
+            _schedule_charging_update(self.hass, self.coordinator)
+            if super().available and not self._is_charging:
+                _LOGGER.warning(EXCEPTION_WARNING_MSG)
+                return
+            raise HomeAssistantError(
+                f"ChargePoint did not confirm that charging stopped: {exc!r}"
+            ) from exc
+        except APIError as exc:
+            raise HomeAssistantError(f"Failed to stop charging: {exc}") from exc
+        self.coordinator.data[ACCT_SESSION] = None
+        await self.coordinator.async_request_refresh()
+        _schedule_charging_update(self.hass, self.coordinator)
+
+
+class ChargePointChargerStopChargingButton(
+    ChargePointStopButton, ChargePointChargerEntity
+):
     """Button entity for stopping a charging session."""
 
     def __init__(self, client, coordinator, description, charger_id):
@@ -106,29 +168,49 @@ class ChargePointChargerStopChargingButton(ButtonEntity, ChargePointChargerEntit
         self._attr_unique_id = f"{charger_id}_{description.key}"
 
     @property
-    def available(self) -> bool:
+    def _is_charging(self) -> bool:
+        """Whether the charger or its session says it is charging.
+
+        The charger reports this right away, while the session details can take
+        many minutes to appear.
+        """
         return (
-            super().available
-            and self.session is not None
-            and self.session.charging_state.upper() == CHARGER_SESSION_STATE_IN_USE
+            self.charger_status.charging_status.upper() == CHARGER_STATUS_CHARGING
+            or _in_use(self.session)
         )
 
+    def _session_to_stop(self) -> Optional[ChargingSession]:
+        """Return the running session, built from its ID if it has no details yet."""
+        reported = _reported_session(self.charger_status)
+        details = self.session
+        if details and _in_use(details):
+            # Details from before an outage can belong to an earlier session.
+            if reported is None or reported[1] == details.session_id:
+                return details
+
+        if reported is None:
+            user_status = self.coordinator.data[ACCT_CRG_STATUS]
+            if not user_status or not user_status.session_id:
+                return None
+            if self.charger_id not in (s.id for s in user_status.stations):
+                return None
+            reported = 1, user_status.session_id
+
+        port, session_id = reported
+        session = ChargingSession(
+            session_id=session_id, device_id=self.charger_id, outlet_number=port
+        )
+        session._client = self.client
+        return session
+
     async def async_press(self) -> None:
-        if not self.session:
+        session = self._session_to_stop() if self._is_charging else None
+        if not session:
             raise HomeAssistantError("Cannot stop a session that doesn't exist!")
-        try:
-            _LOGGER.info("Stopping ChargePoint session: %s", self.session.session_id)
-            await self.session.stop()
-        except CommunicationError:
-            _LOGGER.warning(EXCEPTION_WARNING_MSG)
-        except APIError as exc:
-            raise HomeAssistantError(f"Failed to stop charging: {exc}") from exc
-        self.session = None
-        await self.coordinator.async_request_refresh()
-        _schedule_charging_update(self.hass, self.coordinator)
+        await self._async_stop(session)
 
 
-class ChargePointStopPublicChargingButton(ButtonEntity, ChargePointEntity):
+class ChargePointStopPublicChargingButton(ChargePointStopButton, ChargePointEntity):
     """Account-level button for stopping an active public charging session.
 
     Available whenever the account has an IN_USE session that is not associated
@@ -155,27 +237,14 @@ class ChargePointStopPublicChargingButton(ButtonEntity, ChargePointEntity):
         return session
 
     @property
-    def available(self) -> bool:
-        return (
-            super().available
-            and self._public_session is not None
-            and self._public_session.charging_state.upper()
-            == CHARGER_SESSION_STATE_IN_USE
-        )
+    def _is_charging(self) -> bool:
+        return _in_use(self._public_session)
 
     async def async_press(self) -> None:
         session = self._public_session
         if not session:
             raise HomeAssistantError("Cannot stop a session that doesn't exist!")
-        try:
-            _LOGGER.info("Stopping ChargePoint public session: %s", session.session_id)
-            await session.stop()
-        except CommunicationError:
-            _LOGGER.warning(EXCEPTION_WARNING_MSG)
-        except APIError as exc:
-            raise HomeAssistantError(f"Failed to stop charging: {exc}") from exc
-        await self.coordinator.async_request_refresh()
-        _schedule_charging_update(self.hass, self.coordinator)
+        await self._async_stop(session)
 
 
 _RESTART_DESCRIPTION = ChargePointChargerButtonEntityDescription(

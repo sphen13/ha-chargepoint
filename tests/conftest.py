@@ -162,9 +162,10 @@ def make_mock_map_station(
     return station
 
 
-def make_mock_user_charging_status():
+def make_mock_user_charging_status(*, session_id=99999, station_id=CHARGER_ID):
     status = MagicMock()
-    status.session_id = 99999
+    status.session_id = session_id
+    status.stations = [MagicMock(id=station_id)]
     return status
 
 
@@ -251,6 +252,12 @@ def make_mock_client():
     client.set_led_brightness = AsyncMock()
     client.restart_home_charger = AsyncMock()
     client.start_charging_session = AsyncMock(return_value=make_mock_session())
+    # Sessions that the integration builds itself send their commands through this.
+    client._request = AsyncMock(
+        return_value=MagicMock(
+            status=200, json=AsyncMock(return_value={}), release=AsyncMock()
+        )
+    )
     client.close = AsyncMock()
     return client
 

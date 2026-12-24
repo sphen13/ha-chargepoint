@@ -45,6 +45,7 @@ RETRY_INTERVAL = 30
 
 TOKEN_FILE_NAME = "chargepoint_session.json"
 CHARGER_SESSION_STATE_IN_USE = "IN_USE"
+CHARGER_STATUS_CHARGING = "CHARGING"
 
 # Account Data
 ACCT_INFO = "account_information"

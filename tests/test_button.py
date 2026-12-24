@@ -3,7 +3,9 @@
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aiohttp import ClientConnectionError
 from homeassistant.exceptions import HomeAssistantError
+from python_chargepoint.types import HomeChargerStatus
 from python_chargepoint.web_auth import RenewalUnavailable
 
 from .conftest import (
@@ -11,6 +13,7 @@ from .conftest import (
     PUBLIC_STATION_ID,
     USER_ID,
     get_entity_id,
+    make_charging_status_validation_error,
     make_communication_error,
     make_datadome_captcha,
     make_mock_charger_status,
@@ -181,16 +184,172 @@ async def test_stop_charging_button_press(
     session.stop.assert_awaited_once()
 
 
-async def test_stop_charging_communication_error_does_not_raise(
-    hass, setup_integration_with_session, mock_client_with_session
-):
-    session = mock_client_with_session.get_charging_session.return_value
-    session.stop = AsyncMock(side_effect=make_communication_error())
+_STOP_ERRORS = pytest.mark.parametrize(
+    "error",
+    [make_communication_error(), ClientConnectionError("offline"), TimeoutError()],
+    ids=["communication", "connection", "timeout"],
+)
 
-    entity_id = get_entity_id(hass, "button", f"{CHARGER_ID}_stop_charging_session")
+
+async def _press(hass, entity_id):
     await hass.services.async_call(
         "button", "press", {"entity_id": entity_id}, blocking=True
     )
+
+
+@_STOP_ERRORS
+async def test_stop_charging_failure_raises_and_keeps_the_button(
+    hass, setup_integration_with_session, mock_client_with_session, error
+):
+    session = mock_client_with_session.get_charging_session.return_value
+    session.stop = AsyncMock(side_effect=error)
+
+    entity_id = get_entity_id(hass, "button", f"{CHARGER_ID}_stop_charging_session")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _press(hass, entity_id)
+    assert hass.states.get(entity_id).state != "unavailable"
+
+
+@_STOP_ERRORS
+async def test_stop_charging_error_after_charging_ended_does_not_raise(
+    hass, setup_integration_with_session, mock_client_with_session, error
+):
+    """The stop can work even though ChargePoint never confirms it."""
+    session = mock_client_with_session.get_charging_session.return_value
+    session.stop = AsyncMock(side_effect=error)
+    mock_client_with_session.get_user_charging_status.return_value = None
+
+    entity_id = get_entity_id(hass, "button", f"{CHARGER_ID}_stop_charging_session")
+    await _press(hass, entity_id)
+    assert hass.states.get(entity_id).state == "unavailable"
+
+
+async def test_stop_charging_failure_raises_when_result_is_unknown(
+    hass, setup_integration_with_session, mock_client_with_session
+):
+    """Without a fresh status, a failed stop must not pass for a successful one."""
+    session = mock_client_with_session.get_charging_session.return_value
+    session.stop = AsyncMock(side_effect=make_communication_error())
+    mock_client_with_session.get_home_charger_status.side_effect = (
+        make_communication_error()
+    )
+
+    entity_id = get_entity_id(hass, "button", f"{CHARGER_ID}_stop_charging_session")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _press(hass, entity_id)
+
+
+# ---------------------------------------------------------------------------
+# Stopping while the session details are missing
+# ---------------------------------------------------------------------------
+
+
+async def _setup_charging(hass, config_entry, client, *, sessions, session=None):
+    """Set up with a charging charger, and with session details only if given."""
+    client.get_home_charger_status = AsyncMock(
+        return_value=HomeChargerStatus.model_validate(
+            {
+                "brand": "CP",
+                "model": "CPH50-NEMA6-50-L23",
+                "chargingStatus": "CHARGING",
+                "isPluggedIn": True,
+                "isConnected": True,
+                "sessions": sessions,
+            }
+        )
+    )
+    client.get_charging_session = AsyncMock(
+        return_value=session,
+        side_effect=None if session else make_charging_status_validation_error(),
+    )
+    with patch(
+        "custom_components.chargepoint.ChargePoint.create",
+        new_callable=AsyncMock,
+        return_value=client,
+    ):
+        config_entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+    return get_entity_id(hass, "button", f"{CHARGER_ID}_stop_charging_session")
+
+
+def _sent_stop(client):
+    """Return the body of the stop command, which is sent before its confirmation."""
+    return client._request.await_args_list[0].kwargs["json"]
+
+
+async def test_stop_charging_uses_session_reported_by_charger(
+    hass, config_entry, mock_client
+):
+    mock_client.get_user_charging_status.return_value = make_mock_user_charging_status(
+        session_id=0
+    )
+    entity_id = await _setup_charging(
+        hass, config_entry, mock_client, sessions=[{"port": 2, "id": "4242"}]
+    )
+    assert hass.states.get(entity_id).state != "unavailable"
+
+    await _press(hass, entity_id)
+    assert _sent_stop(mock_client) == {
+        "deviceId": CHARGER_ID,
+        "portNumber": 2,
+        "sessionId": 4242,
+    }
+
+
+async def test_stop_charging_ignores_details_of_an_earlier_session(
+    hass, config_entry, mock_client
+):
+    earlier = make_mock_session()
+    mock_client.get_user_charging_status.return_value = make_mock_user_charging_status()
+    entity_id = await _setup_charging(
+        hass,
+        config_entry,
+        mock_client,
+        sessions=[{"port": 1, "id": "4242"}],
+        session=earlier,
+    )
+
+    await _press(hass, entity_id)
+    earlier.stop.assert_not_awaited()
+    assert _sent_stop(mock_client)["sessionId"] == 4242
+
+
+@pytest.mark.parametrize("sessions", [[], [{"port": 1}], [{"id": "?", "port": 1}]])
+async def test_stop_charging_falls_back_to_user_status(
+    hass, config_entry, mock_client, sessions
+):
+    mock_client.get_user_charging_status.return_value = make_mock_user_charging_status()
+    entity_id = await _setup_charging(
+        hass, config_entry, mock_client, sessions=sessions
+    )
+
+    await _press(hass, entity_id)
+    assert _sent_stop(mock_client) == {
+        "deviceId": CHARGER_ID,
+        "portNumber": 1,
+        "sessionId": 99999,
+    }
+
+
+@pytest.mark.parametrize(
+    "user_status",
+    [
+        None,
+        make_mock_user_charging_status(session_id=0),
+        make_mock_user_charging_status(station_id=PUBLIC_STATION_ID),
+    ],
+    ids=["none", "no_id", "other_station"],
+)
+async def test_stop_charging_raises_without_a_session_of_this_charger(
+    hass, config_entry, mock_client, user_status
+):
+    mock_client.get_user_charging_status.return_value = user_status
+    entity_id = await _setup_charging(hass, config_entry, mock_client, sessions=[])
+
+    with pytest.raises(HomeAssistantError, match="Cannot stop"):
+        await _press(hass, entity_id)
+    mock_client._request.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -379,17 +538,17 @@ async def test_stop_public_charging_button_press(
     session.stop.assert_awaited_once()
 
 
-async def test_stop_public_charging_button_communication_error_does_not_raise(
-    hass, setup_integration_with_public_session, mock_client_with_public_session
+@_STOP_ERRORS
+async def test_stop_public_charging_failure_raises_and_keeps_the_button(
+    hass, setup_integration_with_public_session, mock_client_with_public_session, error
 ):
-    """CommunicationError from stop() is logged but does not raise to the user."""
     session = mock_client_with_public_session.get_charging_session.return_value
-    session.stop = AsyncMock(side_effect=make_communication_error())
+    session.stop = AsyncMock(side_effect=error)
 
     entity_id = get_entity_id(hass, "button", _PUBLIC_STOP_UID)
-    await hass.services.async_call(
-        "button", "press", {"entity_id": entity_id}, blocking=True
-    )
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _press(hass, entity_id)
+    assert hass.states.get(entity_id).state != "unavailable"
 
 
 async def test_stop_public_charging_button_schedules_fast_poll(
